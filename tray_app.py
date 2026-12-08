@@ -8,18 +8,19 @@ from ctypes import wintypes
 from concurrent.futures import ThreadPoolExecutor
 from PySide6.QtWidgets import (QApplication, QSystemTrayIcon, QMenu, QWidget, 
                              QLabel, QVBoxLayout, QHBoxLayout, QPushButton, 
-                             QListWidget, QListWidgetItem, QDialog, QAbstractItemView,
+                             QDialog,
                              QGraphicsDropShadowEffect, QCheckBox, QFrame, QScrollArea,
                              QSpinBox, QMessageBox)
 from PySide6.QtGui import (QIcon, QPixmap, QPainter, QColor, QFont, QPen, 
                            QAction, QActionGroup, QCursor, QPainterPath, QGuiApplication,
-                           QShortcut, QKeySequence, QDesktopServices)
-from PySide6.QtCore import QTimer, Qt, QSize, QEvent, QObject, QSharedMemory, QAbstractNativeEventFilter, QUrl
+                           QShortcut, QKeySequence)
+from PySide6.QtCore import QTimer, Qt, QEvent, QObject, QSharedMemory, QAbstractNativeEventFilter
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 import config
 import metrics
-import updater
+import netconfig
+import net_ui
 
 # Styling constants for sensors
 SENSOR_METADATA = {
@@ -164,9 +165,8 @@ def migrate_config_keys():
     except Exception:
         pass
 
-# Pre-populate dynamic disk sensors immediately
-initialize_dynamic_sensors()
-migrate_config_keys()
+# Dynamic sensors are initialised in MeterTray.__init__ (not at import time) so that merely
+# importing this module (installer mode, second instance) never spawns the disk-probe process.
 
 
 def send_ipc_command(command, timeout_ms=1200):
@@ -568,35 +568,10 @@ class AboutDialog(QDialog):
         layout.addLayout(btn_layout)
 
     def check_for_updates(self):
-        """Check for updates from the UI thread to avoid Qt cross-thread dialog issues."""
+        # Close first: the update flow shows its own (non-modal progress) dialogs.
+        self.accept()
         if self.check_updates_callback:
-            self.check_updates_callback()
-            return
-
-        self.setEnabled(False)
-        try:
-            newer, tag = updater.is_newer_version_available()
-            if newer and tag:
-                reply = QMessageBox.question(
-                    self,
-                    "Update Available",
-                    f"A new version ({tag}) is available!\n\nWould you like to update now?",
-                    QMessageBox.Yes | QMessageBox.No,
-                    QMessageBox.Yes,
-                )
-                if reply == QMessageBox.Yes:
-                    success, msg = updater.perform_upgrade()
-                    if success:
-                        QMessageBox.information(self, "Update Complete", msg)
-                        self.close()
-                    else:
-                        QMessageBox.warning(self, "Update Failed", msg)
-            else:
-                QMessageBox.information(self, "No Updates", "You are already running the latest version.")
-        except Exception as e:
-            QMessageBox.warning(self, "Check Failed", f"Failed to check for updates: {str(e)}")
-        finally:
-            self.setEnabled(True)
+            QTimer.singleShot(0, self.check_updates_callback)
 
 class ThresholdDialog(QDialog):
     """Configure per-sensor alert thresholds. 0 = disabled."""
@@ -1440,7 +1415,10 @@ class MeterTray(QObject):
     def __init__(self, uninstall_callback=None, parent=None):
         super().__init__(parent)
         self.uninstall_callback = uninstall_callback
-        
+
+        initialize_dynamic_sensors()
+        migrate_config_keys()
+
         self.cfg = config.load_config()
         self.tray_icons = []
         
@@ -1479,6 +1457,17 @@ class MeterTray(QObject):
         self._disk_temp_updated_at = {}
         self._disk_temp_last_request = {}
         self._disk_temp_min_interval = 20.0
+
+        self._update_flow = net_ui.UpdateFlow(
+            quit_callback=self.quit_app,
+            open_proxy_settings=self.open_proxy_dialog,
+            parent=self,
+        )
+        # Fill in the proxy from the system settings on first run (PAC lookup can be slow,
+        # so it runs off the UI thread and is collected in poll_metrics).
+        self._proxy_detect_future = None
+        if self.cfg.get("proxy_auto_detect", True) and not self.cfg.get("proxy_url"):
+            self._proxy_detect_future = self._executor.submit(netconfig.detect_proxy_values)
         
         self.timer = QTimer()
         self.timer.timeout.connect(self.poll_metrics)
@@ -1583,6 +1572,14 @@ class MeterTray(QObject):
         self.menu.addAction(self.companion_compact_action)
         
         self.menu.addSeparator()
+
+        proxy_action = QAction("Network / Proxy Settings...", self)
+        proxy_action.triggered.connect(self.open_proxy_dialog)
+        self.menu.addAction(proxy_action)
+
+        update_action = QAction("Check for Updates...", self)
+        update_action.triggered.connect(self.check_for_updates)
+        self.menu.addAction(update_action)
 
         about_action = QAction("About Taskbar Metering...", self)
         about_action.triggered.connect(self.open_about_dialog)
@@ -1714,24 +1711,20 @@ class MeterTray(QObject):
         
     def update_startup_registry(self):
         try:
-            import winreg
-            key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
-            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_ALL_ACCESS)
-            app_name = "TaskbarMetering"
-            if self.cfg["launch_on_startup"]:
-                exe_path = os.path.abspath(sys.argv[0])
-                if " " in exe_path:
-                    exe_path = f'"{exe_path}"'
-                winreg.SetValueEx(key, app_name, 0, winreg.REG_SZ, f"{exe_path} --run")
+            import installer
+            info = installer.get_registered_install_info()
+            if info.get("installed"):
+                exe_path = info["exe_path"]
             else:
-                try:
-                    winreg.DeleteValue(key, app_name)
-                except FileNotFoundError:
-                    pass
-            winreg.CloseKey(key)
+                exe_path = sys.executable if getattr(sys, "frozen", False) else os.path.abspath(sys.argv[0])
+            installer.register_startup(
+                exe_path,
+                bool(self.cfg.get("launch_on_startup", True)),
+                bool(self.cfg.get("run_as_admin", False)),
+            )
         except Exception:
-            pass
-            
+            logging.exception("Failed to update startup registration")
+
     def open_config_dialog(self):
         self.flyout.hide()
         dialog = SensorConfigDialog(self.on_config_saved)
@@ -1792,7 +1785,23 @@ class MeterTray(QObject):
             tray_icon.show()
             self.tray_icons.append((key, tray_icon))
             
+    def _collect_detected_proxy(self):
+        future = self._proxy_detect_future
+        if future is None or not future.done():
+            return
+        self._proxy_detect_future = None
+        try:
+            host, port = future.result()
+        except Exception:
+            return
+        if host and not self.cfg.get("proxy_url"):
+            self.cfg["proxy_url"] = host
+            self.cfg["proxy_port"] = port
+            config.save_config(self.cfg)
+            logging.getLogger(__name__).info("Detected system proxy %s:%s", host, port)
+
     def poll_metrics(self):
+        self._collect_detected_proxy()
         if self._paused:
             return
         now = time.monotonic()
@@ -1836,15 +1845,15 @@ class MeterTray(QObject):
             values[ram_key] = r.get("temp")
             freshness[ram_key] = {"state": "fresh", "updated_at": wall_now}
         
-        self.flyout.update_metrics(values, freshness, history=self._sensor_history)
-        self.companion_bar.update_metrics(values, freshness)
-
         # Append current values to sparkline history (max 60 samples)
         for key, val in values.items():
             buf = self._sensor_history.setdefault(key, [])
             buf.append(val)
             if len(buf) > 60:
                 buf.pop(0)
+
+        self.flyout.update_metrics(values, freshness, history=self._sensor_history)
+        self.companion_bar.update_metrics(values, freshness)
 
         self._check_thresholds(values)
         
@@ -1953,8 +1962,18 @@ class MeterTray(QObject):
             self.quit_app()
 
     def open_about_dialog(self):
-        dlg = AboutDialog()
+        dlg = AboutDialog(check_updates_callback=self.check_for_updates)
         dlg.exec()
+
+    def open_proxy_dialog(self):
+        """Returns True when the settings were saved."""
+        self.flyout.hide()
+        self._proxy_detect_future = None  # the user is taking over
+        return net_ui.edit_proxy_settings(self.cfg)
+
+    def check_for_updates(self):
+        self.flyout.hide()
+        self._update_flow.start()
 
     def open_threshold_dialog(self):
         self.flyout.hide()

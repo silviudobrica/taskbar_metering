@@ -1,6 +1,7 @@
-﻿import ctypes
+import ctypes
 import json
 import logging
+import os
 import re
 import struct
 import subprocess
@@ -20,6 +21,19 @@ except Exception:
     pass
 
 logger = logging.getLogger(__name__)
+
+
+class _MEMORY_BASIC_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BaseAddress", ctypes.c_void_p),
+        ("AllocationBase", ctypes.c_void_p),
+        ("AllocationProtect", ctypes.c_uint32),
+        ("PartitionId", ctypes.c_uint16),
+        ("RegionSize", ctypes.c_size_t),
+        ("State", ctypes.c_uint32),
+        ("Protect", ctypes.c_uint32),
+        ("Type", ctypes.c_uint32),
+    ]
 
 
 class _HwinfoSharedMemoryReader:
@@ -67,6 +81,8 @@ class _HwinfoSharedMemoryReader:
         kernel32.UnmapViewOfFile.restype = ctypes.c_int
         kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
         kernel32.CloseHandle.restype = ctypes.c_int
+        kernel32.VirtualQuery.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+        kernel32.VirtualQuery.restype = ctypes.c_size_t
 
         h_map = kernel32.OpenFileMappingW(self.FILE_MAP_READ, 0, map_name)
         if not h_map:
@@ -78,8 +94,14 @@ class _HwinfoSharedMemoryReader:
             if not p_view:
                 return None
 
-            # Read a generous slice. The mapping is small in practice.
-            return ctypes.string_at(p_view, 2 * 1024 * 1024)
+            # Read exactly the mapped region; reading past it raises an access violation.
+            mbi = _MEMORY_BASIC_INFORMATION()
+            if not kernel32.VirtualQuery(p_view, ctypes.byref(mbi), ctypes.sizeof(mbi)):
+                return None
+            size = int(mbi.RegionSize)
+            if size <= 0:
+                return None
+            return ctypes.string_at(p_view, min(size, 8 * 1024 * 1024))
         except Exception:
             return None
         finally:
@@ -110,10 +132,10 @@ class _HwinfoSharedMemoryReader:
         if not self._header_bounds_ok(len(blob), offset_sensor, size_sensor, num_sensor, offset_read, size_read, num_read):
             return []
 
-        readings = self._parse_sm2_like(blob, offset_sensor, size_sensor, num_sensor, offset_read, size_read, num_read)
-        if readings:
+        readings = self._parse_classic(blob, offset_sensor, size_sensor, num_sensor, offset_read, size_read, num_read)
+        if any(r.get("label") for r in readings):
             return readings
-        return self._parse_classic(blob, offset_sensor, size_sensor, num_sensor, offset_read, size_read, num_read)
+        return self._parse_sm2_like(blob, offset_sensor, size_sensor, num_sensor, offset_read, size_read, num_read)
 
     def _header_bounds_ok(self, blob_len, offset_sensor, size_sensor, num_sensor, offset_read, size_read, num_read):
         if size_sensor <= 0 or size_read <= 0:
@@ -339,6 +361,13 @@ class _HwinfoSharedMemoryReader:
 
 
 _hwinfo_reader = _HwinfoSharedMemoryReader()
+_warned = set()
+
+
+def _warn_once(key, msg, *args):
+    if key not in _warned:
+        _warned.add(key)
+        logger.warning(msg, *args)
 
 _disk_usage_cache = []
 _disk_usage_thread = None
@@ -440,7 +469,7 @@ def get_cpu_temp():
     if best is not None:
         return best[1]
 
-    logger.warning("HWiNFO temperature source unavailable: CPU temperature not found")
+    _warn_once("cpu_temp", "HWiNFO temperature source unavailable: CPU temperature not found")
     return None
 
 
@@ -476,13 +505,21 @@ def _update_disk_usage():
             "powershell",
             "-NoProfile",
             "-Command",
-            "while($true) { Get-CimInstance Win32_PerfFormattedData_PerfDisk_PhysicalDisk | Select-Object Name, PercentIdleTime | ConvertTo-Json -Compress; Start-Sleep -Seconds 1 }",
+            f"$parentPid = {os.getpid()}; while(Get-Process -Id $parentPid -ErrorAction SilentlyContinue) {{ Get-CimInstance Win32_PerfFormattedData_PerfDisk_PhysicalDisk | Select-Object Name, PercentIdleTime | ConvertTo-Json -Compress; Start-Sleep -Seconds 1 }}",
         ]
 
         startupinfo = subprocess.STARTUPINFO()
         startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
 
-        _disk_usage_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, startupinfo=startupinfo)
+        _disk_usage_proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            startupinfo=startupinfo,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
 
         for line in _disk_usage_proc.stdout:
             line = line.strip()
@@ -574,7 +611,7 @@ def get_drive_temp(device_name):
     if best is not None:
         return best[1]
 
-    logger.warning("HWiNFO temperature source unavailable: disk temperature not found for %s", device_name)
+    _warn_once(("disk_temp", str(device_name)), "HWiNFO temperature source unavailable: disk temperature not found for %s", device_name)
     return None
 
 

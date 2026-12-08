@@ -42,13 +42,16 @@ A lightweight Windows system-tray application that renders real-time hardware me
 - **Companion bar** — optional compact bar anchored near the taskbar showing all active sensors at a glance (supports compact mode)
 - **Sensors supported:**
   - CPU Usage (%)
-  - CPU Temperature (°C, via WMI)
+  - CPU Temperature (°C, via HWiNFO shared memory)
   - RAM Usage (%)
   - GPU Usage (%) — NVIDIA only, via NVML
   - GPU Temperature (°C) — NVIDIA only
   - Per-disk Usage (%) — auto-detected for all fixed drives
-  - Per-disk Temperature (°C) — via PowerShell Storage API
+  - Per-disk Temperature (°C) — via HWiNFO shared memory
+  - RAM DIMM Temperatures (°C) — via HWiNFO shared memory, when exposed
 - **Sensor configuration dialog** — toggle sensors on/off and reorder them with arrow buttons; order is reflected left-to-right on the tray icon
+- **Check for updates** — right-click the tray icon → *Check for Updates...* to compare against the latest GitHub release and upgrade (newer release) or reinstall (same release)
+- **Proxy support** — the system proxy (PAC script, static Windows proxy or `HTTP(S)_PROXY`) is detected automatically on first run; host, port and an optional proxy CA certificate bundle (PEM) can be set in the installer or under *Network / Proxy Settings...* in the tray menu
 - **Alert thresholds** — configure per-sensor limits; a tray balloon fires (at most once per minute) when a value is exceeded
 - **Historical sparklines** — each dashboard card shows a compact 60-sample trend line
 - **Global hotkey** — `Ctrl + Shift + M` shows/hides the dashboard from anywhere on the desktop
@@ -95,16 +98,12 @@ python -m venv venv
 ### 3. Install dependencies
 
 ```powershell
-pip install PySide6 psutil pynvml
+pip install -r requirements.txt
 ```
 
-> `pynvml` is optional. If no NVIDIA GPU is present, GPU sensors will simply show as unavailable.
+> `nvidia-ml-py` (the `pynvml` module) is optional at runtime. If no NVIDIA GPU is present, GPU sensors simply show as unavailable.
 >
-> For improved CPU and disk temperature detection, also install the WMI module:
-> ```powershell
-> pip install pywin32 wmi
-> ```
-> If `wmi` is not installed, the app will fall back to PowerShell WMI queries, which are slower and less reliable.
+> Temperature sensors (CPU, disk, RAM) require [HWiNFO](https://www.hwinfo.com/) running with **Shared Memory Support** enabled.
 
 ### 4. Launch the application
 
@@ -145,12 +144,25 @@ Run the helper script to produce a single-file executable in `dist/`:
 
 This script:
 1. Cleans previous `build/` and `dist/` directories
-2. Runs PyInstaller using `taskbar_meter.spec` when present, otherwise falls back to building from `main.py`
-3. Outputs `dist\taskbar_meter.exe`
+2. Runs PyInstaller (`--onefile --windowed`, with the app icon) on `main.py`
+3. Outputs `dist	askbar_meter.exe`
 
-> Requires PyInstaller: `pip install pyinstaller`
+> Requires PyInstaller: `pip install -r requirements-build.txt`
 
 The resulting `taskbar_meter.exe` bundles all dependencies and can be distributed without a Python installation.
+
+---
+
+## Releasing
+
+Releases are built by GitHub Actions (`.github/workflows/release.yml`). Tag and push:
+
+```powershell
+git tag v1.3.1
+git push origin v1.3.1
+```
+
+The workflow stamps `APP_VERSION` from the tag, builds `taskbar_meter.exe` on `windows-latest`, smoke-tests it, and publishes a GitHub release with the exe and a SHA-256 checksum. The in-app updater downloads the release asset named `taskbar_meter.exe`. Tags must look like `vMAJOR.MINOR.PATCH`. Bump `APP_VERSION` in `config.py` too, so source builds match.
 
 ---
 
@@ -218,9 +230,13 @@ taskbar_metering/
 ├── metrics.py           # Hardware metric collectors (CPU, RAM, GPU, disk)
 ├── config.py            # Config load/save, default values, AppData paths, APP_VERSION
 ├── installer.py         # Installation wizard UI and uninstall logic
-├── app.manifest         # Per-Monitor V2 DPI awareness manifest (embedded by PyInstaller)
-├── taskbar_meter.spec   # PyInstaller build spec (references app.manifest)
+├── updater.py           # GitHub release check and self-update
+├── netconfig.py         # Proxy detection, proxy / CA-bundle aware HTTP opener
+├── net_ui.py            # Proxy settings dialog and update-check flow (tray + installer)
+├── requirements.txt     # Runtime dependencies
+├── requirements-build.txt  # Runtime + PyInstaller
 ├── build.bat            # Helper script to invoke PyInstaller
+├── .github/workflows/release.yml  # Tag-triggered build & release
 └── LICENSE              # Apache License 2.0
 ```
 

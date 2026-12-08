@@ -6,7 +6,6 @@ import subprocess
 import winreg
 import ctypes
 import logging
-import threading
 from PySide6.QtWidgets import (QWidget, QLabel, QPushButton, QVBoxLayout, 
                              QHBoxLayout, QLineEdit, QFileDialog, QCheckBox, 
                              QMessageBox, QGraphicsDropShadowEffect, QApplication)
@@ -15,7 +14,7 @@ from PySide6.QtCore import Qt, QSize
 from PySide6.QtNetwork import QLocalSocket
 
 import config
-import updater
+import net_ui
 
 logger = logging.getLogger(__name__)
 
@@ -206,7 +205,7 @@ class InstallerWindow(QWidget):
     
     def _init_install_ui(self):
         """UI for fresh installation"""
-        self.setFixedSize(520, 390)
+        self.setFixedSize(520, 430)
         self.setWindowFlags(Qt.Window | Qt.CustomizeWindowHint | Qt.WindowCloseButtonHint)
         
         # Enable premium dark mode stylesheet
@@ -339,6 +338,18 @@ class InstallerWindow(QWidget):
         admin_label.setStyleSheet("font-size: 11px; color: #90A4AE; margin-top: 5px;")
         admin_label.setWordWrap(True)
         options_layout.addWidget(admin_label)
+
+        proxy_row = QHBoxLayout()
+        self.proxy_btn = QPushButton("Network / Proxy...")
+        self.proxy_btn.setObjectName("SecondaryBtn")
+        self.proxy_btn.setStyleSheet("padding: 6px 14px; font-size: 12px;")
+        self.proxy_btn.clicked.connect(self.open_proxy_settings)
+        self.proxy_status = QLabel()
+        self.proxy_status.setStyleSheet("font-size: 11px; color: #90A4AE;")
+        proxy_row.addWidget(self.proxy_btn)
+        proxy_row.addWidget(self.proxy_status, 1)
+        options_layout.addLayout(proxy_row)
+        self._refresh_proxy_status()
         
         main_layout.addLayout(options_layout)
         
@@ -363,7 +374,7 @@ class InstallerWindow(QWidget):
     
     def _init_manage_ui(self):
         """UI for managing existing installation (Uninstall/Repair/Upgrade)"""
-        self.setFixedSize(500, 350)
+        self.setFixedSize(560, 350)
         self.setWindowFlags(Qt.Window | Qt.CustomizeWindowHint | Qt.WindowCloseButtonHint)
         
         self.setStyleSheet("""
@@ -474,8 +485,13 @@ class InstallerWindow(QWidget):
         self.check_update_btn.setObjectName("SecondaryBtn")
         self.check_update_btn.clicked.connect(self.check_for_updates)
         
+        self.proxy_btn = QPushButton("Network / Proxy...")
+        self.proxy_btn.setObjectName("SecondaryBtn")
+        self.proxy_btn.clicked.connect(self.open_proxy_settings)
+
         row1_layout.addWidget(self.launch_btn)
         row1_layout.addWidget(self.check_update_btn)
+        row1_layout.addWidget(self.proxy_btn)
         btn_layout.addLayout(row1_layout)
         
         # Row 2: Repair and Uninstall
@@ -562,7 +578,7 @@ class InstallerWindow(QWidget):
             if os.path.abspath(current_src).lower() != os.path.abspath(target_file).lower():
                 if not current_src.endswith(".exe"):
                     shutil.copy2(current_src, target_file)
-                    for pyfile in ["config.py", "metrics.py", "tray_app.py", "installer.py", "updater.py"]:
+                    for pyfile in ["config.py", "metrics.py", "tray_app.py", "installer.py", "updater.py", "netconfig.py", "net_ui.py"]:
                         src_file = os.path.join(os.path.dirname(current_src), pyfile)
                         if os.path.exists(src_file):
                             shutil.copy2(src_file, os.path.join(target_dir, pyfile))
@@ -619,41 +635,42 @@ class InstallerWindow(QWidget):
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to launch application:\n{str(e)}")
     
+    def open_proxy_settings(self):
+        """Returns True when the settings were saved."""
+        # Reload first so settings changed by a running tray instance are not overwritten.
+        latest = config.load_config()
+        for key in net_ui.PROXY_KEYS:
+            self.cfg[key] = latest.get(key, self.cfg.get(key))
+        saved = net_ui.edit_proxy_settings(self.cfg, self)
+        self._refresh_proxy_status()
+        return saved
+
+    def _refresh_proxy_status(self):
+        label = getattr(self, "proxy_status", None)
+        if label is None:
+            return
+        host = str(self.cfg.get("proxy_url", "") or "")
+        port = str(self.cfg.get("proxy_port", "") or "")
+        text = f"Proxy: {host}:{port}" if host else "Proxy: system default"
+        if self.cfg.get("ca_bundle_path"):
+            text += "  ·  custom CA bundle"
+        label.setText(text)
+
+    def _quit_for_update(self):
+        self.close()
+        QApplication.quit()
+
     def check_for_updates(self):
-        """Check for updates in a background thread"""
-        self.check_update_btn.setEnabled(False)
-        self.check_update_btn.setText("Checking...")
-        
-        def check_thread():
-            try:
-                newer_available, tag = updater.is_newer_version_available()
-                
-                if newer_available:
-                    reply = QMessageBox.question(
-                        self,
-                        "Update Available",
-                        f"A new version {tag} is available.\n\nWould you like to download and install it?",
-                        QMessageBox.Yes | QMessageBox.No
-                    )
-                    
-                    if reply == QMessageBox.Yes:
-                        self.check_update_btn.setText("Downloading...")
-                        try:
-                            updater.perform_upgrade()
-                            self.close()
-                        except Exception as e:
-                            QMessageBox.critical(self, "Update Failed", f"Failed to upgrade:\n{str(e)}")
-                else:
-                    QMessageBox.information(self, "Up to Date", f"You have the latest version ({config.APP_VERSION})")
-            except Exception as e:
-                QMessageBox.critical(self, "Check Failed", f"Failed to check for updates:\n{str(e)}")
-            finally:
-                self.check_update_btn.setEnabled(True)
-                self.check_update_btn.setText("Check for Updates")
-        
-        thread = threading.Thread(target=check_thread, daemon=True)
-        thread.start()
-    
+        """Check for updates; offers upgrade or reinstall (non-blocking, shared with the tray app)."""
+        if getattr(self, "_update_flow", None) is None:
+            self._update_flow = net_ui.UpdateFlow(
+                quit_callback=self._quit_for_update,
+                open_proxy_settings=self.open_proxy_settings,
+                parent_widget=self,
+                parent=self,
+            )
+        self._update_flow.start()
+
     def repair_installation(self):
         """Repair the installation by restoring files"""
         reply = QMessageBox.question(
@@ -684,7 +701,7 @@ class InstallerWindow(QWidget):
                 QMessageBox.information(self, "Success", "Installation repaired successfully!")
             else:
                 # Copy Python files
-                for pyfile in ["config.py", "metrics.py", "tray_app.py", "installer.py", "updater.py", "main.py"]:
+                for pyfile in ["config.py", "metrics.py", "tray_app.py", "installer.py", "updater.py", "netconfig.py", "net_ui.py", "main.py"]:
                     src_file = os.path.join(os.path.dirname(current_src), pyfile)
                     if os.path.exists(src_file):
                         shutil.copy2(src_file, os.path.join(target_dir, pyfile))
@@ -709,27 +726,9 @@ class InstallerWindow(QWidget):
     
     def prompt_uninstall(self):
         """Prompt user to confirm uninstallation"""
-        reply = QMessageBox.warning(
-            self,
-            "Uninstall Taskbar Metering",
-            "Are you sure you want to uninstall Taskbar Metering?\n\n"
-            "Your configuration settings will be preserved in:\n"
-            f"{os.path.join(os.environ.get('LOCALAPPDATA', '~'), 'TaskbarMetering', 'config.json')}\n\n"
-            "Click 'Uninstall' to proceed.",
-            QMessageBox.Ok | QMessageBox.Cancel
-        )
-        
-        if reply == QMessageBox.Ok:
-            if self.cfg.get("run_as_admin", False) and not is_admin():
-                try:
-                    exe_path = os.path.abspath(sys.argv[0])
-                    ctypes.windll.shell32.ShellExecuteW(None, "runas", exe_path, "--uninstall", None, 1)
-                    self.close()
-                except Exception as e:
-                    QMessageBox.critical(self, "Error", f"Failed to start elevated uninstall:\n{str(e)}")
-                return
-            run_uninstallation()
-            self.close()
+        # run_uninstallation() shows the single confirmation dialog (and handles elevation).
+        run_uninstallation()
+        self.close()
 
 
 def register_startup(exe_path, enabled, run_as_admin=False):
@@ -781,7 +780,7 @@ def register_uninstaller(exe_path, install_dir, run_as_admin=False):
         winreg.SetValueEx(key, "UninstallString", 0, winreg.REG_SZ, uninst_cmd)
         
         winreg.SetValueEx(key, "DisplayIcon", 0, winreg.REG_SZ, exe_path)
-        winreg.SetValueEx(key, "Publisher", 0, winreg.REG_SZ, "Charlie")
+        winreg.SetValueEx(key, "Publisher", 0, winreg.REG_SZ, "Silviu Dobrica")
         winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, config.APP_VERSION)
         winreg.SetValueEx(key, "InstallLocation", 0, winreg.REG_SZ, install_dir)
         winreg.SetValueEx(key, "NoModify", 0, winreg.REG_DWORD, 1)
@@ -805,7 +804,7 @@ def create_start_menu_shortcut(exe_path, run_as_admin=False):
         safe_exe = exe_path.replace("'", "''")
 
         if run_as_admin:
-            target_path = r"C:\\Windows\\System32\\schtasks.exe"
+            target_path = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "schtasks.exe")
             target_args = f'/Run /TN "{ELEVATED_TASK_NAME}"'
         else:
             target_path = safe_exe
@@ -839,10 +838,9 @@ def run_uninstallation():
             pass
 
     # 1. Show confirmation dialog FIRST
-    import ctypes
     confirm = ctypes.windll.user32.MessageBoxW(
         0, 
-        "Are you sure you want to uninstall Taskbar Metering?\nThis will remove startup shortcuts and delete application files.", 
+        "Are you sure you want to uninstall Taskbar Metering?\nThis will remove startup entries, shortcuts and application files.\nYour settings and logs are kept.", 
         "Uninstall Confirmation", 
         0x20 | 0x1  # MB_ICONQUESTION | MB_OKCANCEL
     )
@@ -919,9 +917,9 @@ def run_uninstallation():
 taskkill /F /IM taskbar_meter.exe /T >nul 2>&1
 timeout /t 2 /nobreak
 taskkill /F /IM taskbar_meter.exe /T >nul 2>&1
-if exist "{install_dir}" rmdir /s /q "{install_dir}" >nul 2>&1
-if exist "{app_dir}" rmdir /s /q "{app_dir}" >nul 2>&1
-exit /b 0
+del /f /q "{install_dir}\\taskbar_meter.exe" "{install_dir}\\*.py" >nul 2>&1
+rmdir "{install_dir}" >nul 2>&1
+(goto) 2>nul & del "%~f0"
 '''
             batch_file = os.path.join(os.environ.get("TEMP", "C:\\Temp"), "taskbar_meter_uninstall.bat")
             with open(batch_file, "w") as f:
@@ -931,7 +929,8 @@ exit /b 0
             ctypes.windll.user32.MessageBoxW(
                 0, 
                 "Taskbar Metering has been uninstalled successfully.\n\n"
-                "Registry entries, shortcuts, and application files are being removed.", 
+                "Registry entries, shortcuts, and application files are being removed.\n"
+                "Your settings and logs were kept.", 
                 "Uninstallation Complete", 
                 0x40 | 0x0
             )

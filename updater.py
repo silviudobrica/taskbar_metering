@@ -4,63 +4,114 @@ Handles checking for new releases on GitHub and upgrading the application
 """
 
 import os
+import re
 import sys
 import json
+import tempfile
 import urllib.request
+import ssl
 import urllib.error
 import logging
 import subprocess
-import shutil
-import time
-from pathlib import Path
 
 import config
+import netconfig
 
 logger = logging.getLogger(__name__)
 
 GITHUB_API_URL = "https://api.github.com/repos/silviudobrica/taskbar_metering/releases/latest"
 GITHUB_RELEASES_PAGE = "https://github.com/silviudobrica/taskbar_metering/releases"
+ASSET_NAME = "taskbar_meter.exe"
+_REQUEST_HEADERS = {"User-Agent": "TaskbarMetering-Updater", "Accept": "application/vnd.github+json"}
 
 
 def parse_version(version_str):
-    """Parse version string like '1.1.0' into tuple for comparison"""
+    """Parse a version string like 'v1.1.0' into a tuple for comparison."""
     try:
-        return tuple(int(x) for x in version_str.strip('v').split('.'))
+        parts = re.findall(r"\d+", str(version_str).split("-", 1)[0])
+        return tuple(int(p) for p in parts) if parts else (0, 0, 0)
     except (ValueError, AttributeError):
         return (0, 0, 0)
 
 
-def is_newer_version_available():
-    """Check if a newer version is available on GitHub"""
+def _fetch_latest_release():
+    request = urllib.request.Request(GITHUB_API_URL, headers=_REQUEST_HEADERS)
+    with netconfig.open_url(request, timeout=10) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def describe_network_error(exc):
+    """Short, user-facing explanation of a failed request."""
+    reason = getattr(exc, "reason", exc)
+    if isinstance(reason, ssl.SSLError) or "CERTIFICATE_VERIFY_FAILED" in str(exc):
+        return (
+            "The server certificate could not be verified. If you are behind a corporate proxy, "
+            "add its certificate bundle in Network / Proxy Settings."
+        )
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code == 407:
+            return "The proxy requires authentication, which is not supported."
+        if exc.code == 404:
+            return "No published release was found."
+        if exc.code == 403:
+            return "GitHub refused the request (rate limit reached). Try again later."
+        return f"GitHub returned HTTP {exc.code}."
+    return f"Could not reach GitHub ({reason}). Check your connection or Network / Proxy Settings."
+
+
+def check_for_update():
+    """
+    Query the latest GitHub release. Never raises. Returns a dict:
+      ok, error, latest_tag, current_version, newer, download_url
+    """
+    result = {
+        "ok": False,
+        "error": None,
+        "latest_tag": None,
+        "current_version": config.APP_VERSION,
+        "newer": False,
+        "download_url": None,
+    }
     try:
-        with urllib.request.urlopen(GITHUB_API_URL, timeout=5) as response:
-            data = json.loads(response.read().decode())
-            latest_tag = data.get('tag_name', 'v1.0.0')
-            latest_version = parse_version(latest_tag)
-            current_version = parse_version(config.APP_VERSION)
-            
-            logger.debug(f"Current version: {current_version}, Latest: {latest_version}")
-            return latest_version > current_version, latest_tag
+        data = _fetch_latest_release()
     except Exception as e:
         logger.warning(f"Failed to check for updates: {e}")
+        result["error"] = describe_network_error(e)
+        return result
+
+    result["ok"] = True
+    result["latest_tag"] = data.get("tag_name") or "v0.0.0"
+    result["newer"] = parse_version(result["latest_tag"]) > parse_version(config.APP_VERSION)
+    result["download_url"] = next(
+        (a.get("browser_download_url") for a in data.get("assets", []) if a.get("name") == ASSET_NAME),
+        None,
+    )
+    return result
+
+
+def is_newer_version_available():
+    """Check if a newer version is available on GitHub. Returns (bool, tag)."""
+    status = check_for_update()
+    if not status["ok"]:
         return False, None
-
-
-def get_latest_release_info():
-    """Get full release info from GitHub"""
-    try:
-        with urllib.request.urlopen(GITHUB_API_URL, timeout=5) as response:
-            return json.loads(response.read().decode())
-    except Exception as e:
-        logger.warning(f"Failed to fetch release info: {e}")
-        return None
+    return status["newer"], status["latest_tag"]
 
 
 def download_exe(download_url, target_path):
-    """Download the latest executable from GitHub"""
+    """Download the release executable from GitHub"""
     try:
         logger.info(f"Downloading from {download_url}")
-        urllib.request.urlretrieve(download_url, target_path)
+        request = urllib.request.Request(download_url, headers={"User-Agent": _REQUEST_HEADERS["User-Agent"]})
+        with netconfig.open_url(request, timeout=60) as response, open(target_path, "wb") as out:
+            while True:
+                chunk = response.read(1024 * 256)
+                if not chunk:
+                    break
+                out.write(chunk)
+        if os.path.getsize(target_path) < 1024 * 1024:
+            logger.error("Downloaded file is implausibly small; discarding")
+            os.remove(target_path)
+            return False
         logger.info(f"Downloaded to {target_path}")
         return True
     except Exception as e:
@@ -68,153 +119,96 @@ def download_exe(download_url, target_path):
         return False
 
 
-def kill_running_instances():
-    """Kill all running taskbar_meter processes"""
-    try:
-        # Use taskkill to terminate the process
-        subprocess.run(
-            ["taskkill", "/F", "/IM", "taskbar_meter.exe"],
-            capture_output=True,
-            timeout=5
-        )
-        logger.info("Killed running instances of taskbar_meter.exe")
-        time.sleep(1)  # Give processes time to clean up
-        return True
-    except Exception as e:
-        logger.warning(f"Failed to kill processes: {e}")
-        return False
-
-
-def backup_executable(exe_path):
-    """Create a backup of the current executable"""
-    try:
-        backup_path = exe_path + ".bak"
-        shutil.copy2(exe_path, backup_path)
-        logger.info(f"Created backup at {backup_path}")
-        return backup_path
-    except Exception as e:
-        logger.error(f"Failed to create backup: {e}")
+def _target_exe():
+    """Path of the executable to replace: the registered install if present, else the running exe."""
+    if not getattr(sys, "frozen", False):
         return None
+    try:
+        import installer  # lazy: installer imports this module
+        info = installer.get_registered_install_info()
+        if info.get("installed") and info.get("exe_path"):
+            return info["exe_path"]
+    except Exception:
+        pass
+    return sys.executable
 
 
-def replace_executable(old_path, new_path, backup_path=None):
-    """Replace the old executable with the new one, with retry logic for locked files"""
-    max_retries = 5
-    retry_delay = 0.5
-    
-    for attempt in range(max_retries):
-        try:
-            # Remove old executable
-            if os.path.exists(old_path):
-                os.remove(old_path)
-            
-            # Move new executable to target location
-            shutil.move(new_path, old_path)
-            logger.info(f"Successfully replaced executable at {old_path}")
-            
-            # Clean up backup if successful
-            if backup_path and os.path.exists(backup_path):
-                try:
-                    os.remove(backup_path)
-                except Exception:
-                    pass
-            
-            return True
-        except PermissionError as e:
-            if attempt < max_retries - 1:
-                logger.warning(f"File locked, retrying in {retry_delay}s... (attempt {attempt + 1}/{max_retries})")
-                time.sleep(retry_delay)
-                retry_delay *= 1.5  # Exponential backoff
-            else:
-                logger.error(f"Failed to replace executable after {max_retries} attempts: {e}")
-                # Restore backup if available
-                if backup_path and os.path.exists(backup_path):
-                    try:
-                        shutil.copy2(backup_path, old_path)
-                        logger.info("Restored backup after failed upgrade")
-                    except Exception:
-                        pass
-                return False
-        except Exception as e:
-            logger.error(f"Unexpected error replacing executable: {e}")
-            return False
-    
-    return False
+def _write_swap_script(new_exe, target_exe, restart_as_admin):
+    """Helper script: waits for the app to exit, swaps the exe (with retries) and relaunches."""
+    restart = (
+        'schtasks /Run /TN "TaskbarMetering_AutoRun" >nul 2>&1'
+        if restart_as_admin
+        else f'start "" "{target_exe}" --run'
+    )
+    script = f"""@echo off
+timeout /t 2 /nobreak >nul
+taskkill /F /IM {ASSET_NAME} /T >nul 2>&1
+set /a tries=0
+:retry
+move /Y "{new_exe}" "{target_exe}" >nul 2>&1
+if not errorlevel 1 goto done
+set /a tries+=1
+if %tries% GEQ 20 goto fail
+timeout /t 1 /nobreak >nul
+goto retry
+:done
+{restart}
+goto end
+:fail
+del "{new_exe}" >nul 2>&1
+:end
+(goto) 2>nul & del "%~f0"
+"""
+    script_path = os.path.join(os.path.dirname(new_exe), "swap_and_restart.bat")
+    with open(script_path, "w", encoding="ascii", errors="replace") as f:
+        f.write(script)
+    return script_path
 
 
-def perform_upgrade():
+def can_self_update():
+    """Self-update only works for the packaged executable."""
+    return bool(getattr(sys, "frozen", False))
+
+
+def perform_upgrade(force=False, status=None):
     """
-    Full upgrade workflow:
-    1. Check for newer version
-    2. Kill running instances
-    3. Download new executable
-    4. Backup current executable
-    5. Replace with new version
-    6. Restart application
+    Download the latest release and schedule the swap.
+
+    force=True reinstalls the latest release even when it is not newer than the running one.
+    status may be a fresh check_for_update() result, to avoid a second API call.
+
+    The running executable cannot overwrite itself, so a detached helper script waits for
+    the app to exit, replaces the exe and relaunches it. On success the caller MUST quit
+    the application promptly. Returns (success, message).
     """
     try:
-        logger.info("Starting upgrade process...")
-        
-        # Step 1: Check for newer version
-        newer_available, latest_tag = is_newer_version_available()
-        if not newer_available:
-            logger.info("Already running latest version")
-            return False, "Already running the latest version"
-        
-        logger.info(f"New version available: {latest_tag}")
-        
-        # Step 2: Get release info and find download URL
-        release_info = get_latest_release_info()
-        if not release_info:
-            return False, "Failed to fetch release information"
-        
-        # Find the exe download URL
-        download_url = None
-        for asset in release_info.get('assets', []):
-            if asset['name'] == 'taskbar_meter.exe':
-                download_url = asset['browser_download_url']
-                break
-        
-        if not download_url:
-            return False, "No executable found in latest release"
-        
-        logger.info(f"Found download URL: {download_url}")
-        
-        # Step 3: Kill running instances
-        kill_running_instances()
-        
-        # Step 4: Download new executable to temp location
-        temp_dir = os.path.join(os.environ.get("TEMP"), "taskbar_meter_update")
-        os.makedirs(temp_dir, exist_ok=True)
-        temp_exe = os.path.join(temp_dir, "taskbar_meter_new.exe")
-        
-        if not download_exe(download_url, temp_exe):
-            return False, "Failed to download update"
-        
-        # Step 5: Get current executable path
-        current_exe = os.path.abspath(sys.argv[0])
-        if not current_exe.endswith('.exe'):
-            # If running from source, can't upgrade exe
-            logger.warning("Running from source code, cannot upgrade exe")
+        target_exe = _target_exe()
+        if not target_exe:
             return False, "Cannot upgrade when running from source"
-        
-        # Step 6: Backup current executable
-        backup_path = backup_executable(current_exe)
-        
-        # Step 7: Replace with new version
-        if not replace_executable(current_exe, temp_exe, backup_path):
-            return False, "Failed to install updated executable"
-        
-        logger.info("Upgrade completed successfully")
-        
-        # Step 8: Restart application
-        try:
-            subprocess.Popen([current_exe, "--run"])
-        except Exception as e:
-            logger.error(f"Failed to restart application: {e}")
-        
-        return True, f"Successfully upgraded to {latest_tag}"
-        
+
+        status = status or check_for_update()
+        if not status["ok"]:
+            return False, status["error"] or "Failed to fetch release information"
+        if not status["newer"] and not force:
+            return False, "Already running the latest version"
+        if not status["download_url"]:
+            return False, "No executable found in latest release"
+
+        temp_dir = tempfile.mkdtemp(prefix="taskbar_meter_update_")
+        new_exe = os.path.join(temp_dir, "taskbar_meter_new.exe")
+        if not download_exe(status["download_url"], new_exe):
+            return False, "Failed to download update"
+
+        restart_as_admin = bool(config.load_config().get("run_as_admin", False))
+        script = _write_swap_script(new_exe, target_exe, restart_as_admin)
+        subprocess.Popen(
+            ["cmd.exe", "/c", script],
+            creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS,
+            close_fds=True,
+        )
+        verb = "Updating to" if status["newer"] else "Reinstalling"
+        return True, f"{verb} {status['latest_tag']}. The application will restart."
+
     except Exception as e:
         logger.error(f"Upgrade failed: {e}")
         return False, f"Upgrade failed: {str(e)}"

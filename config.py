@@ -17,7 +17,12 @@ DEFAULT_CONFIG = {
     "tray_icon_font_size": 10,
     "companion_font_size": 11,
     "thresholds": {},
-    "hotkey_enabled": True
+    "hotkey_enabled": True,
+    # Network (update checks): empty proxy = Windows system proxy / direct connection
+    "proxy_url": "",
+    "proxy_port": "",
+    "proxy_auto_detect": True,
+    "ca_bundle_path": ""
 }
 
 APP_IPC_SERVER_NAME = "TaskbarMeteringIPC"
