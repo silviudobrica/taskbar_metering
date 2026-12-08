@@ -27,17 +27,12 @@ if errorlevel 1 (
 
 set "PYINSTALLER_CMD=%PYTHON_CMD% -m PyInstaller"
 
-REM Clean up previous build outputs (keep the spec file - it contains hidden imports)
+REM Clean up previous build outputs
 if exist build rmdir /s /q build
 if exist dist rmdir /s /q dist
 
-REM Run PyInstaller using the maintained spec file
-if exist taskbar_meter.spec (
-	%PYINSTALLER_CMD% --noconfirm --clean taskbar_meter.spec
-) else (
-	echo [WARN] taskbar_meter.spec not found. Using main.py defaults.
-	%PYINSTALLER_CMD% --noconfirm --clean --specpath build --onefile --windowed --name taskbar_meter main.py
-)
+REM Single-file windowed build (no spec file needed)
+%PYINSTALLER_CMD% --noconfirm --clean --onefile --windowed --name taskbar_meter --icon taskbar_metering.ico main.py
 
 if errorlevel 1 (
 	echo ====================================================
