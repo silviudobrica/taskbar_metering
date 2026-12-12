@@ -21,7 +21,7 @@ if not defined PYTHON_CMD set "PYTHON_CMD=python"
 "%PYTHON_CMD%" -m PyInstaller --version >nul 2>&1
 if errorlevel 1 (
 	echo [ERROR] PyInstaller is not available for "%PYTHON_CMD%".
-	echo         Install it in that environment: "%PYTHON_CMD%" -m pip install pyinstaller
+	echo         Install it in that environment: "%PYTHON_CMD%" -m pip install -r requirements-build.txt
 	exit /b 1
 )
 
@@ -32,7 +32,7 @@ if exist build rmdir /s /q build
 if exist dist rmdir /s /q dist
 
 REM Single-file windowed build (no spec file needed)
-%PYINSTALLER_CMD% --noconfirm --clean --onefile --windowed --name taskbar_meter --icon taskbar_metering.ico main.py
+%PYINSTALLER_CMD% --noconfirm --clean --onefile --windowed --name taskbar_meter --icon assets\taskbar_metering.ico main.py
 
 if errorlevel 1 (
 	echo ====================================================

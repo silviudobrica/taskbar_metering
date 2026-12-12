@@ -3,25 +3,26 @@ Auto-update module for Taskbar Metering
 Handles checking for new releases on GitHub and upgrading the application
 """
 
+import hashlib
+import json
+import logging
 import os
 import re
-import sys
-import json
-import tempfile
-import urllib.request
 import ssl
-import urllib.error
-import logging
 import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
 
-import config
-import netconfig
+from . import config, netconfig
 
 logger = logging.getLogger(__name__)
 
 GITHUB_API_URL = "https://api.github.com/repos/silviudobrica/taskbar_metering/releases/latest"
 GITHUB_RELEASES_PAGE = "https://github.com/silviudobrica/taskbar_metering/releases"
-ASSET_NAME = "taskbar_meter.exe"
+ASSET_NAME = config.EXE_NAME
+CHECKSUM_ASSET_NAME = ASSET_NAME + ".sha256"
 _REQUEST_HEADERS = {"User-Agent": "TaskbarMetering-Updater", "Accept": "application/vnd.github+json"}
 
 
@@ -62,7 +63,7 @@ def describe_network_error(exc):
 def check_for_update():
     """
     Query the latest GitHub release. Never raises. Returns a dict:
-      ok, error, latest_tag, current_version, newer, download_url
+      ok, error, latest_tag, current_version, newer, download_url, checksum_url
     """
     result = {
         "ok": False,
@@ -71,6 +72,7 @@ def check_for_update():
         "current_version": config.APP_VERSION,
         "newer": False,
         "download_url": None,
+        "checksum_url": None,
     }
     try:
         data = _fetch_latest_release()
@@ -82,19 +84,10 @@ def check_for_update():
     result["ok"] = True
     result["latest_tag"] = data.get("tag_name") or "v0.0.0"
     result["newer"] = parse_version(result["latest_tag"]) > parse_version(config.APP_VERSION)
-    result["download_url"] = next(
-        (a.get("browser_download_url") for a in data.get("assets", []) if a.get("name") == ASSET_NAME),
-        None,
-    )
+    assets = {a.get("name"): a.get("browser_download_url") for a in data.get("assets", [])}
+    result["download_url"] = assets.get(ASSET_NAME)
+    result["checksum_url"] = assets.get(CHECKSUM_ASSET_NAME)
     return result
-
-
-def is_newer_version_available():
-    """Check if a newer version is available on GitHub. Returns (bool, tag)."""
-    status = check_for_update()
-    if not status["ok"]:
-        return False, None
-    return status["newer"], status["latest_tag"]
 
 
 def download_exe(download_url, target_path):
@@ -119,12 +112,32 @@ def download_exe(download_url, target_path):
         return False
 
 
+def verify_checksum(file_path, checksum_url):
+    """Compare the file's SHA-256 with the release's published checksum. Returns an error or None."""
+    try:
+        request = urllib.request.Request(checksum_url, headers={"User-Agent": _REQUEST_HEADERS["User-Agent"]})
+        with netconfig.open_url(request, timeout=20) as response:
+            expected = response.read(4096).decode("ascii", errors="ignore").split()[0].lower()
+    except Exception as e:
+        logger.error(f"Failed to download checksum: {e}")
+        return "Could not download the release checksum to verify the update."
+
+    digest = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 256), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != expected:
+        logger.error("Checksum mismatch: expected %s, got %s", expected, digest.hexdigest())
+        return "The downloaded update is corrupt (checksum mismatch)."
+    return None
+
+
 def _target_exe():
     """Path of the executable to replace: the registered install if present, else the running exe."""
     if not getattr(sys, "frozen", False):
         return None
     try:
-        import installer  # lazy: installer imports this module
+        from . import installer
         info = installer.get_registered_install_info()
         if info.get("installed") and info.get("exe_path"):
             return info["exe_path"]
@@ -133,13 +146,8 @@ def _target_exe():
     return sys.executable
 
 
-def _write_swap_script(new_exe, target_exe, restart_as_admin):
+def _write_swap_script(new_exe, target_exe):
     """Helper script: waits for the app to exit, swaps the exe (with retries) and relaunches."""
-    restart = (
-        'schtasks /Run /TN "TaskbarMetering_AutoRun" >nul 2>&1'
-        if restart_as_admin
-        else f'start "" "{target_exe}" --run'
-    )
     script = f"""@echo off
 timeout /t 2 /nobreak >nul
 taskkill /F /IM {ASSET_NAME} /T >nul 2>&1
@@ -152,7 +160,7 @@ if %tries% GEQ 20 goto fail
 timeout /t 1 /nobreak >nul
 goto retry
 :done
-{restart}
+start "" "{target_exe}" --run
 goto end
 :fail
 del "{new_exe}" >nul 2>&1
@@ -198,9 +206,13 @@ def perform_upgrade(force=False, status=None):
         new_exe = os.path.join(temp_dir, "taskbar_meter_new.exe")
         if not download_exe(status["download_url"], new_exe):
             return False, "Failed to download update"
+        if status.get("checksum_url"):
+            error = verify_checksum(new_exe, status["checksum_url"])
+            if error:
+                os.remove(new_exe)
+                return False, error
 
-        restart_as_admin = bool(config.load_config().get("run_as_admin", False))
-        script = _write_swap_script(new_exe, target_exe, restart_as_admin)
+        script = _write_swap_script(new_exe, target_exe)
         subprocess.Popen(
             ["cmd.exe", "/c", script],
             creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS,
