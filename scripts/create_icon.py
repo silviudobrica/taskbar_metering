@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """
-Generate a simple icon for Taskbar Metering
+Regenerate the application icon in assets/ (requires Pillow: pip install pillow).
 """
-import os
-from PIL import Image, ImageDraw, ImageFont
+from pathlib import Path
+
+from PIL import Image, ImageDraw
+
+ASSETS = Path(__file__).resolve().parent.parent / "assets"
 
 # Create a 256x256 image with dark background
 icon_size = 256
@@ -47,13 +50,13 @@ for point in points:
     )
 
 # Save as PNG
-output_path = 'taskbar_metering_icon.png'
+output_path = ASSETS / 'taskbar_metering_icon.png'
 img.save(output_path, 'PNG')
 print(f"✓ Icon created: {output_path}")
 
 # Also save as ICO (for Windows)
 try:
-    ico_path = 'taskbar_metering.ico'
+    ico_path = ASSETS / 'taskbar_metering.ico'
     img.save(ico_path, 'ICO')
     print(f"✓ ICO file created: {ico_path}")
 except Exception as e:

@@ -1,5 +1,5 @@
 """
-Shared network UI used by both the tray app and the installer:
+Network UI shared by the tray app and the installer:
   * ProxySettingsDialog - proxy host/port (with auto-detect) and CA certificate bundle
   * UpdateFlow          - non-blocking "check for updates" -> upgrade / reinstall prompt
 """
@@ -11,29 +11,11 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFileDialog, QH
                                QLabel, QLineEdit, QMessageBox, QProgressDialog, QPushButton,
                                QVBoxLayout)
 
-import config
-import netconfig
-import updater
+from .. import config, netconfig, updater
+from . import theme
 
 PROXY_KEYS = ("proxy_url", "proxy_port", "ca_bundle_path", "proxy_auto_detect")
 
-_DIALOG_STYLE = """
-    QDialog { background-color: #121214; color: #ECEFF1; font-family: 'Segoe UI'; }
-    QLabel { color: #ECEFF1; font-size: 12px; }
-    QLabel#Section { color: #2979FF; font-size: 11px; font-weight: bold; }
-    QLabel#Desc { color: #90A4AE; font-size: 11px; }
-    QLineEdit {
-        background-color: #1A1A1E; border: 1px solid #2D2D35; border-radius: 5px;
-        padding: 6px 10px; font-size: 12px; color: #FFFFFF;
-    }
-    QLineEdit:focus { border: 1px solid #2979FF; }
-    QCheckBox { color: #ECEFF1; font-size: 12px; spacing: 8px; }
-    QPushButton { font-size: 12px; font-weight: bold; border-radius: 5px; padding: 7px 14px; }
-    QPushButton#PrimaryBtn { background-color: #2979FF; color: white; border: none; }
-    QPushButton#PrimaryBtn:hover { background-color: #448AFF; }
-    QPushButton#SecondaryBtn { background-color: #1A1A1E; border: 1px solid #2D2D35; color: #B0BEC5; }
-    QPushButton#SecondaryBtn:hover { background-color: #2D2D35; color: #FFFFFF; }
-"""
 
 
 class ProxySettingsDialog(QDialog):
@@ -44,7 +26,7 @@ class ProxySettingsDialog(QDialog):
         self.setWindowTitle("Network / Proxy Settings")
         self.setFixedSize(480, 360)
         self.setWindowFlags(Qt.Window | Qt.CustomizeWindowHint | Qt.WindowCloseButtonHint)
-        self.setStyleSheet(_DIALOG_STYLE)
+        self.setStyleSheet(theme.DIALOG_STYLE)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 20, 22, 18)

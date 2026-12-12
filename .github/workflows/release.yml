@@ -24,7 +24,7 @@ jobs:
           cache-dependency-path: requirements*.txt
 
       - name: Install dependencies
-        run: python -m pip install -r requirements-build.txt
+        run: python -m pip install -r requirements-build.txt -r requirements-dev.txt
 
       - name: Stamp version from tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -32,8 +32,12 @@ jobs:
         run: |
           $version = "${{ github.ref_name }}".TrimStart('v')
           if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Tag '${{ github.ref_name }}' is not of the form vMAJOR.MINOR.PATCH" }
-          (Get-Content config.py) -replace 'APP_VERSION = ".*"', "APP_VERSION = `"$version`"" | Set-Content config.py
-          Select-String -Path config.py -Pattern 'APP_VERSION'
+          $file = "taskbar_metering/config.py"
+          (Get-Content $file) -replace '^APP_VERSION = ".*"', "APP_VERSION = `"$version`"" | Set-Content $file
+          if (-not (Select-String -Path $file -Pattern "^APP_VERSION = `"$version`"")) { throw "APP_VERSION was not stamped" }
+
+      - name: Run tests
+        run: python -m pytest -q
 
       - name: Build executable
         shell: cmd
