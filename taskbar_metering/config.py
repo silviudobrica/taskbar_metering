@@ -5,7 +5,7 @@ import logging
 import os
 
 APP_NAME = "Taskbar Metering"
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.4.0"
 APP_IPC_SERVER_NAME = "TaskbarMeteringIPC"
 EXE_NAME = "taskbar_meter.exe"
 GITHUB_URL = "https://github.com/silviudobrica/taskbar_metering"

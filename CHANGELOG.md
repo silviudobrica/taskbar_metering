@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.0 — 2026-12-12
 
 ### Removed
 - **Administrator mode.** It existed for the WMI temperature queries that 1.3.0 replaced with
